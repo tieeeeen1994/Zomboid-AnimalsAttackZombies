@@ -1,0 +1,2 @@
+2.0.1
+- Much less server lag around big flocks and herds. With a coop of over a thousand chickens the zombie check took about half a second, once a second, even with no zombie close by. It now only looks at animals near a zombie, and does nothing at all when no zombie is around. The animals behave exactly as before.

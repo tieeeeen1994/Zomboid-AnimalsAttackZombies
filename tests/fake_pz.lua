@@ -34,6 +34,13 @@ local function newList(values)
     function list:size() return #self.values end
     function list:get(i) return self.values[i + 1] end
     function list:add(v) self.values[#self.values + 1] = v end
+    function list:iterator()
+        local i, values = 0, self.values
+        return strict({
+            hasNext = function() return i < #values end,
+            next = function() i = i + 1 return values[i] end,
+        }, "Iterator")
+    end
     return strict(list, "List")
 end
 NewList = newList

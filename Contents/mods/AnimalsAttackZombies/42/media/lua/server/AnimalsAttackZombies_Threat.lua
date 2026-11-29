@@ -98,27 +98,130 @@ local function isHurt(animal)
     return threshold > 0 and animal:getHealth() * 100 < threshold
 end
 
--- herds: group -> list of every loaded animal of that group (for herd mates).
--- roster: the roster animals, with their profile when their species is turned on.
-local function collectAnimals(cell)
-    local herds, roster = {}, {}
-    local animals = cell:getAnimals()
-    for i = 0, animals:size() - 1 do
-        local animal = animals:get(i)
-        if isActive(animal) then
+-- Cost (2026-11-29, from the server profile in a coop of ~1200 chickens: 456 ms a scan, half
+-- the server's time). The first version read every loaded animal through the Java API before
+-- looking for a zombie, walked cell:getAnimals() (a new LinkedList each call, so get(i)
+-- starts from the head every time) by index, gave every rooster a guard point table per
+-- chicken within HerdRadius, and compared every fighter with every other. Now the zombies
+-- come first (no zombie, no work), an animal farther than `reach` from every zombie is
+-- dropped after reading its position, a herd mate is a guard point only while a zombie is
+-- within the animal's engage range of it, and "near" lookups go through buckets. The
+-- outcome is the same: an animal beyond reach could not have found a target, a crowd or
+-- anything to run from, and a guard point with no zombie in range anchors nothing. Kahlua
+-- tables are Java HashMaps with double keys, which get slow as long array-like tables, so
+-- buckets also keep the lists short.
+
+-- Buckets of things by floor and square of `size` tiles.
+local function newGrid(size)
+    return { size = size }
+end
+
+local function bucketKey(cx, cy, z)
+    return (z + 64) * 1e10 + (cx + 50000) * 1e5 + cy
+end
+
+local function gridAdd(grid, item)
+    local size = grid.size
+    local key = bucketKey(math.floor(item.x / size), math.floor(item.y / size), item.z)
+    local bucket = grid[key]
+    if not bucket then
+        bucket = { n = 0 }
+        grid[key] = bucket
+    end
+    bucket.n = bucket.n + 1
+    bucket[bucket.n] = item
+end
+
+-- The buckets that cover the square of radius r around x, y on floor z.
+local function gridBuckets(grid, x, y, z, r)
+    local size, found = grid.size, { n = 0 }
+    for cx = math.floor((x - r) / size), math.floor((x + r) / size) do
+        for cy = math.floor((y - r) / size), math.floor((y + r) / size) do
+            local bucket = grid[bucketKey(cx, cy, z)]
+            if bucket then
+                found.n = found.n + 1
+                found[found.n] = bucket
+            end
+        end
+    end
+    return found
+end
+
+-- Squared distance from x, y to the nearest zombie on floor z within r, or nil.
+local function nearestZombieD2(zombieGrid, x, y, z, r)
+    local best, r2 = nil, r * r
+    local buckets = gridBuckets(zombieGrid, x, y, z, r)
+    for b = 1, buckets.n do
+        local bucket = buckets[b]
+        for i = 1, bucket.n do
+            local zd = bucket[i]
+            local dx, dy = zd.x - x, zd.y - y
+            local d2 = dx * dx + dy * dy
+            if d2 <= r2 and (not best or d2 < best) then
+                best = d2
+            end
+        end
+    end
+    return best
+end
+
+-- The widest engage range any roster animal can have with the current options (the largest
+-- of each of getEngageRange's factors), and how far from a zombie an animal still matters.
+local function getReach()
+    local engage = AAZ.opt("EngageRange", 6) * math.max(1, AAZ.opt("RutRange", 50) / 100)
+    local breedMax = 100
+    for _, profile in pairs(AAZ.roster) do
+        for breed in pairs(profile.breeds or {}) do
+            breedMax = math.max(breedMax, AAZ.breedRange(profile, breed) or 0)
+        end
+    end
+    local geneMax = math.max(0, 0.4 + 0.6 * AAZ.opt("GeneInfluence", 100) / 100)
+    local rangeMax = math.max(1, engage * breedMax / 100 * (0.75 + geneMax * 0.625))
+    local herdRadius, crowdRadius = AAZ.opt("HerdRadius", 8), AAZ.opt("CrowdRadius", 8)
+    local reach = math.max(rangeMax + math.max(herdRadius, AAZ.opt("YoungRadius", 15)),
+        crowdRadius + herdRadius, AAZ.opt("FleeRange", 6))
+    return rangeMax, reach
+end
+
+local function collectZombies(cell, reach)
+    local grid, count = newGrid(math.max(8, reach)), 0
+    local list = cell:getZombieList()
+    for i = 0, list:size() - 1 do
+        local zombie = list:get(i)
+        if AAZ.isFightableZombie(zombie) then
+            count = count + 1
+            gridAdd(grid, { zombie = zombie, x = zombie:getX(), y = zombie:getY(), z = math.floor(zombie:getZ()) })
+        end
+    end
+    return count, grid
+end
+
+-- herds: group -> the animals of that group with a zombie within rangeMax (guard points).
+-- roster: the roster animals within reach of a zombie, or fighting, with their profile when
+-- their species is turned on.
+local function collectAnimals(cell, zombieGrid, rangeMax, reach)
+    local herds, roster, rosterCount = {}, {}, 0
+    local rangeMax2 = rangeMax * rangeMax
+    local it = cell:getAnimals():iterator()
+    while it:hasNext() do
+        local animal = it:next()
+        local x, y, z = animal:getX(), animal:getY(), math.floor(animal:getZ())
+        local zd2 = nearestZombieD2(zombieGrid, x, y, z, reach)
+        if (zd2 or AAZ.isEngaged(animal)) and isActive(animal) then
             local animalType = animal:getAnimalType()
             local def = AnimalDefinitions.animals[animalType]
-            local x, y, z = animal:getX(), animal:getY(), math.floor(animal:getZ())
-            if def and def.group then
+            if def and def.group and zd2 and zd2 <= rangeMax2 then
                 local herd = herds[def.group]
                 if not herd then
-                    herd = {}
+                    herd = { n = 0 }
                     herds[def.group] = herd
                 end
-                herd[#herd + 1] = { animal = animal, x = x, y = y, z = z }
+                herd.n = herd.n + 1
+                herd[herd.n] = { animal = animal, x = x, y = y, z = z, zd2 = zd2 }
             end
             if AAZ.roster[animalType] then
-                roster[#roster + 1] = {
+                rosterCount = rosterCount + 1
+                roster[rosterCount] = {
                     animal = animal, x = x, y = y, z = z,
                     group = def and def.group,
                     profile = AAZ.getProfile(animal),
@@ -129,26 +232,14 @@ local function collectAnimals(cell)
     return herds, roster
 end
 
-local function collectZombies(cell)
-    local zombies = {}
-    local list = cell:getZombieList()
-    for i = 0, list:size() - 1 do
-        local zombie = list:get(i)
-        if AAZ.isFightableZombie(zombie) then
-            zombies[#zombies + 1] = {
-                zombie = zombie, x = zombie:getX(), y = zombie:getY(), z = math.floor(zombie:getZ()),
-            }
-        end
-    end
-    return zombies
-end
-
--- The spots this animal defends, or nil when it has nothing to defend.
-local function getGuardPoints(entry, herds)
-    local points = { { x = entry.x, y = entry.y } }
+-- The spots this animal defends that a zombie within its range could threaten, or nil when
+-- it has nothing to defend. Its own spot is always one.
+local function getGuardPoints(entry, herds, range)
+    local points = { entry }
     local youngRadius, herdRadius = AAZ.opt("YoungRadius", 15), AAZ.opt("HerdRadius", 8)
     if entry.profile.guards == "young" then
         local babies = entry.animal:getBabies()
+        local any = false
         if babies then
             for i = 0, babies:size() - 1 do
                 local baby = babies:get(i)
@@ -156,20 +247,24 @@ local function getGuardPoints(entry, herds)
                     local bx, by = baby:getX(), baby:getY()
                     local dx, dy = bx - entry.x, by - entry.y
                     if dx * dx + dy * dy <= youngRadius * youngRadius then
+                        any = true
                         points[#points + 1] = { x = bx, y = by }
                     end
                 end
             end
         end
-        if #points == 1 then
+        if not any then
             return nil
         end
     else
-        for _, mate in ipairs(herds[entry.group] or {}) do
-            if mate.animal ~= entry.animal and mate.z == entry.z then
+        local herd = herds[entry.group]
+        local r2, range2 = herdRadius * herdRadius, range * range
+        for i = 1, herd and herd.n or 0 do
+            local mate = herd[i]
+            if mate.zd2 <= range2 and mate.animal ~= entry.animal and mate.z == entry.z then
                 local dx, dy = mate.x - entry.x, mate.y - entry.y
-                if dx * dx + dy * dy <= herdRadius * herdRadius then
-                    points[#points + 1] = { x = mate.x, y = mate.y }
+                if dx * dx + dy * dy <= r2 then
+                    points[#points + 1] = mate
                 end
             end
         end
@@ -180,7 +275,7 @@ end
 -- The zombie nearest the animal among those within range of any spot it guards and in a
 -- clear straight line from it, the spot nearest that zombie, and how far the zombie is
 -- from it.
-local function pickTarget(entry, points, range, zombies)
+local function pickTarget(entry, points, range, zombieGrid)
     local minX, maxX, minY, maxY = entry.x, entry.x, entry.y, entry.y
     for _, p in ipairs(points) do
         minX, maxX = math.min(minX, p.x), math.max(maxX, p.x)
@@ -190,20 +285,26 @@ local function pickTarget(entry, points, range, zombies)
 
     local r2 = range * range
     local candidates = {}
-    for _, z in ipairs(zombies) do
-        if z.z == entry.z and z.x >= minX and z.x <= maxX and z.y >= minY and z.y <= maxY
-                and not AAZ.isGivenUp(entry.animal, z.zombie) then
-            local anchor, anchorD2
-            for _, p in ipairs(points) do
-                local dx, dy = z.x - p.x, z.y - p.y
-                local pd2 = dx * dx + dy * dy
-                if pd2 <= r2 and (not anchorD2 or pd2 < anchorD2) then
-                    anchor, anchorD2 = p, pd2
+    local cx, cy = (minX + maxX) / 2, (minY + maxY) / 2
+    local buckets = gridBuckets(zombieGrid, cx, cy, entry.z, math.max(maxX - cx, maxY - cy))
+    for b = 1, buckets.n do
+        local bucket = buckets[b]
+        for i = 1, bucket.n do
+            local z = bucket[i]
+            if z.x >= minX and z.x <= maxX and z.y >= minY and z.y <= maxY
+                    and not AAZ.isGivenUp(entry.animal, z.zombie) then
+                local anchor, anchorD2
+                for _, p in ipairs(points) do
+                    local dx, dy = z.x - p.x, z.y - p.y
+                    local pd2 = dx * dx + dy * dy
+                    if pd2 <= r2 and (not anchorD2 or pd2 < anchorD2) then
+                        anchor, anchorD2 = p, pd2
+                    end
                 end
-            end
-            if anchor then
-                local dx, dy = z.x - entry.x, z.y - entry.y
-                candidates[#candidates + 1] = { z = z, anchor = anchor, anchorD2 = anchorD2, d2 = dx * dx + dy * dy }
+                if anchor then
+                    local dx, dy = z.x - entry.x, z.y - entry.y
+                    candidates[#candidates + 1] = { z = z, anchor = anchor, anchorD2 = anchorD2, d2 = dx * dx + dy * dy }
+                end
             end
         end
     end
@@ -235,26 +336,16 @@ local function commits(animal, profile, anchorDist, range)
     return ZombRandFloat(0, 1) < chance
 end
 
-local function countZombiesNear(entry, zombies, radius)
+-- How many things in the grid are within radius of the entry (and accepted, when given).
+local function countNear(grid, entry, radius, accept)
     local count, r2 = 0, radius * radius
-    for _, z in ipairs(zombies) do
-        if z.z == entry.z then
-            local dx, dy = z.x - entry.x, z.y - entry.y
-            if dx * dx + dy * dy <= r2 then
-                count = count + 1
-            end
-        end
-    end
-    return count
-end
-
--- Other fighters of the same kind standing with this one.
-local function countAllies(entry, fighters)
-    local count, herdRadius = 0, AAZ.opt("HerdRadius", 8)
-    for _, other in ipairs(fighters) do
-        if other ~= entry and other.group == entry.group and other.z == entry.z then
+    local buckets = gridBuckets(grid, entry.x, entry.y, entry.z, radius)
+    for b = 1, buckets.n do
+        local bucket = buckets[b]
+        for i = 1, bucket.n do
+            local other = bucket[i]
             local dx, dy = other.x - entry.x, other.y - entry.y
-            if dx * dx + dy * dy <= herdRadius * herdRadius then
+            if dx * dx + dy * dy <= r2 and (not accept or accept(entry, other)) then
                 count = count + 1
             end
         end
@@ -262,15 +353,21 @@ local function countAllies(entry, fighters)
     return count
 end
 
-local function isOutnumbered(entry, zombies, fighters)
+-- Another fighter of the same kind, standing with this one.
+local function isAlly(entry, other)
+    return other ~= entry and other.group == entry.group
+end
+
+local function isOutnumbered(entry, zombieGrid, fighterGrid)
     local limit = AAZ.opt("CrowdLimit", 4)
     if limit <= 0 then
         return false
     end
-    return countZombiesNear(entry, zombies, AAZ.opt("CrowdRadius", 8)) >= limit + countAllies(entry, fighters)
+    return countNear(zombieGrid, entry, AAZ.opt("CrowdRadius", 8))
+        >= limit + countNear(fighterGrid, entry, AAZ.opt("HerdRadius", 8), isAlly)
 end
 
-local function runFromZombies(entry, zombies, radius)
+local function runFromZombies(entry, zombieGrid, radius)
     local animal = entry.animal
     if animal:isAnimalMoving() then
         return
@@ -281,8 +378,11 @@ local function runFromZombies(entry, zombies, radius)
     end
 
     local nearest, nearestD2
-    for _, z in ipairs(zombies) do
-        if z.z == entry.z then
+    local buckets = gridBuckets(zombieGrid, entry.x, entry.y, entry.z, radius)
+    for b = 1, buckets.n do
+        local bucket = buckets[b]
+        for i = 1, bucket.n do
+            local z = bucket[i]
             local dx, dy = z.x - entry.x, z.y - entry.y
             local d2 = dx * dx + dy * dy
             if d2 <= radius * radius and (not nearestD2 or d2 < nearestD2) then
@@ -323,24 +423,28 @@ local function scan()
     pruneLastFlee()
     AAZ.pruneGivenUp()
 
-    local herds, roster = collectAnimals(cell)
-    if #roster == 0 then
+    local rangeMax, reach = getReach()
+    local zombieCount, zombieGrid = collectZombies(cell, reach)
+    if zombieCount == 0 then
         return
     end
-    local zombies = collectZombies(cell)
-    if #zombies == 0 then
+    local herds, roster = collectAnimals(cell, zombieGrid, rangeMax, reach)
+    if #roster == 0 then
         return
     end
 
     -- Sort the roster into fighters and runners first: the crowd check needs to know who
     -- stands with whom.
     local fighters, runners = {}, {}
+    local fighterGrid = newGrid(math.max(4, AAZ.opt("HerdRadius", 8)))
     for _, entry in ipairs(roster) do
         if entry.profile and not isHurt(entry.animal) then
-            entry.points = getGuardPoints(entry, herds)
+            entry.range = getEngageRange(entry.animal, entry.profile)
+            entry.points = getGuardPoints(entry, herds, entry.range)
         end
         if entry.points then
             fighters[#fighters + 1] = entry
+            gridAdd(fighterGrid, entry)
         else
             -- Hurt, its young gone or its species turned off: a fight in progress ends too.
             AAZ.disengage(entry.animal)
@@ -354,15 +458,14 @@ local function scan()
     end
 
     for _, entry in ipairs(fighters) do
-        if isOutnumbered(entry, zombies, fighters) then
+        if isOutnumbered(entry, zombieGrid, fighterGrid) then
             AAZ.disengage(entry.animal)
-            runFromZombies(entry, zombies, AAZ.opt("CrowdRadius", 8))
+            runFromZombies(entry, zombieGrid, AAZ.opt("CrowdRadius", 8))
         elseif not AAZ.isEngaged(entry.animal) then
-            local range = getEngageRange(entry.animal, entry.profile)
-            local target, anchor, anchorDist = pickTarget(entry, entry.points, range, zombies)
+            local target, anchor, anchorDist = pickTarget(entry, entry.points, entry.range, zombieGrid)
             if target then
-                if commits(entry.animal, entry.profile, anchorDist, range) then
-                    AAZ.engage(entry.animal, target.zombie, entry.profile, range, anchor.x, anchor.y)
+                if commits(entry.animal, entry.profile, anchorDist, entry.range) then
+                    AAZ.engage(entry.animal, target.zombie, entry.profile, entry.range, anchor.x, anchor.y)
                 else
                     watch(entry.animal, target.zombie)
                 end
@@ -371,7 +474,7 @@ local function scan()
     end
 
     for _, entry in ipairs(runners) do
-        runFromZombies(entry, zombies, entry.fleeRadius)
+        runFromZombies(entry, zombieGrid, entry.fleeRadius)
     end
 end
 
